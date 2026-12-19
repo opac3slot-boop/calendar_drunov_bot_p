@@ -1,7 +1,7 @@
 
 import asyncio
 import calendar
-from datetime import date, datetime
+from datetime import date
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -25,10 +25,10 @@ from database import (
     join_company,
     get_user_companies,
     get_busy_blocks,
-    get_user_busy_blocks,
     save_busy_blocks,
     find_common_free_slots,
     get_company_members,
+    get_month_statuses,
     save_meeting_proposal,
     get_meeting_proposals,
     get_meeting_proposal,
@@ -37,7 +37,9 @@ from database import (
 )
 
 
-# -------------------- СОСТОЯНИЯ --------------------
+# ============================================================
+# СОСТОЯНИЯ
+# ============================================================
 
 class CompanyStates(StatesGroup):
     waiting_for_company_name = State()
@@ -50,7 +52,29 @@ class CalendarStates(StatesGroup):
     waiting_for_meeting = State()
 
 
-# -------------------- КЛАВИАТУРЫ --------------------
+# ============================================================
+# ТЕКСТЫ И КЛАВИАТУРЫ
+# ============================================================
+
+MONTHS = [
+    "январь", "февраль", "март", "апрель",
+    "май", "июнь", "июль", "август",
+    "сентябрь", "октябрь", "ноябрь", "декабрь",
+]
+
+MONTHS_GENITIVE = [
+    "января", "февраля", "марта", "апреля",
+    "мая", "июня", "июля", "августа",
+    "сентября", "октября", "ноября", "декабря",
+]
+
+STATUS_MARKS = {
+    "busy": "🟠",
+    "all_busy": "🔴",
+    "free": "🟢",
+    "approved": "🩷",
+}
+
 
 def main_keyboard():
     return ReplyKeyboardMarkup(
@@ -64,6 +88,7 @@ def main_keyboard():
                 KeyboardButton(text="Присоединиться к компании"),
             ],
             [
+                KeyboardButton(text="Участники"),
                 KeyboardButton(text="Предложения встреч"),
             ],
         ],
@@ -82,16 +107,13 @@ def inline_button(text, data):
     return InlineKeyboardButton(text=text, callback_data=data)
 
 
-# -------------------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ --------------------
-
 def format_date(date_string):
     value = date.fromisoformat(date_string)
-    months = [
-        "января", "февраля", "марта", "апреля",
-        "мая", "июня", "июля", "августа",
-        "сентября", "октября", "ноября", "декабря",
-    ]
-    return f"{value.day} {months[value.month - 1]} {value.year}"
+    return (
+        f"{value.day} "
+        f"{MONTHS_GENITIVE[value.month - 1]} "
+        f"{value.year}"
+    )
 
 
 def format_hour(hour):
@@ -101,61 +123,115 @@ def format_hour(hour):
 def user_name(user):
     if user.get("first_name"):
         return user["first_name"]
+
     if user.get("username"):
         return "@" + user["username"]
+
     return f"Участник {user['telegram_id']}"
 
 
-def month_keyboard(company_id, year, month):
-    keyboard = []
+def company_name(companies, company_id):
+    company = next(
+        (item for item in companies if item["id"] == company_id),
+        None,
+    )
+    return company["name"] if company else "Компания"
 
-    keyboard.append([
-        inline_button(
-            "‹",
-            f"month:{company_id}:{year}:{month - 1}",
-        ),
-        inline_button(
-            f"{calendar.month_name[month]} {year}",
-            "noop",
-        ),
-        inline_button(
-            "›",
-            f"month:{company_id}:{year}:{month + 1}",
-        ),
-    ])
 
-    keyboard.append([
-        inline_button(day, "noop")
-        for day in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-    ])
+async def has_access(user_id, company_id):
+    companies = await get_user_companies(user_id)
+    return any(item["id"] == company_id for item in companies)
 
-    month_calendar = calendar.monthcalendar(year, month)
 
-    for week in month_calendar:
+def month_title(year, month):
+    return f"{MONTHS[month - 1].capitalize()} {year}"
+
+
+# ============================================================
+# КАЛЕНДАРЬ
+# ============================================================
+
+async def month_keyboard(company_id, year, month):
+    statuses = await get_month_statuses(company_id, year, month)
+
+    previous_year = year
+    previous_month = month - 1
+
+    if previous_month == 0:
+        previous_month = 12
+        previous_year -= 1
+
+    next_year = year
+    next_month = month + 1
+
+    if next_month == 13:
+        next_month = 1
+        next_year += 1
+
+    keyboard = [
+        [
+            inline_button(
+                "‹",
+                f"month:{company_id}:{previous_year}:{previous_month}",
+            ),
+            inline_button(
+                month_title(year, month),
+                "noop",
+            ),
+            inline_button(
+                "›",
+                f"month:{company_id}:{next_year}:{next_month}",
+            ),
+        ],
+        [
+            inline_button(day, "noop")
+            for day in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        ],
+    ]
+
+    for week in calendar.monthcalendar(year, month):
         row = []
 
         for day_number in week:
             if day_number == 0:
-                row.append(inline_button(" ", "noop"))
-            else:
-                date_string = (
-                    f"{year:04d}-{month:02d}-{day_number:02d}"
+                row.append(inline_button("·", "noop"))
+                continue
+
+            date_string = (
+                f"{year:04d}-{month:02d}-{day_number:02d}"
+            )
+
+            status = statuses.get(date_string, "free")
+            mark = STATUS_MARKS.get(status, "🟢")
+
+            row.append(
+                inline_button(
+                    f"{mark}{day_number}",
+                    f"day:{company_id}:{date_string}",
                 )
-                row.append(
-                    inline_button(
-                        str(day_number),
-                        f"day:{company_id}:{date_string}",
-                    )
-                )
+            )
 
         keyboard.append(row)
 
     keyboard.append([
-        inline_button("Предложения встреч", f"meetings:{company_id}"),
+        inline_button(
+            "Участники",
+            f"members:{company_id}",
+        ),
     ])
 
     keyboard.append([
-        inline_button("К списку компаний", "companies"),
+        inline_button(
+            "Предложения встреч",
+            f"meetings:{company_id}",
+        ),
+    ])
+
+    keyboard.append([
+        inline_button(
+            "К списку компаний",
+            "companies",
+        ),
     ])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -220,7 +296,34 @@ def scope_keyboard():
     )
 
 
-# -------------------- СТАРТ --------------------
+def common_ratio_keyboard(company_id, date_string):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                inline_button(
+                    "Свободны все участники",
+                    f"commonratio:{company_id}:{date_string}:1.0",
+                ),
+            ],
+            [
+                inline_button(
+                    "Свободно не менее 80%",
+                    f"commonratio:{company_id}:{date_string}:0.8",
+                ),
+            ],
+            [
+                inline_button(
+                    "Назад к дате",
+                    f"day:{company_id}:{date_string}",
+                ),
+            ],
+        ]
+    )
+
+
+# ============================================================
+# СТАРТ
+# ============================================================
 
 async def start_handler(message: Message, state: FSMContext):
     await state.clear()
@@ -237,12 +340,15 @@ async def start_handler(message: Message, state: FSMContext):
         "Привет! Это общий календарь для планирования встреч "
         "и свободного времени.\n\n"
         "Создай компанию или присоединись к существующей. "
-        "Затем сможешь отмечать занятость и искать общее свободное время.",
+        "После этого сможешь отмечать занятость, смотреть "
+        "расписание участников и находить общее свободное время.",
         reply_markup=main_keyboard(),
     )
 
 
-# -------------------- КОМПАНИИ --------------------
+# ============================================================
+# СОЗДАНИЕ И ВСТУПЛЕНИЕ В КОМПАНИИ
+# ============================================================
 
 async def create_company_handler(message: Message, state: FSMContext):
     await state.set_state(CompanyStates.waiting_for_company_name)
@@ -288,24 +394,64 @@ async def join_company_handler(message: Message, state: FSMContext):
     )
 
 
-async def invite_code_handler(message: Message, state: FSMContext):
+async def invite_code_handler(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    before = await get_user_companies(user_id)
+    old_ids = {company["id"] for company in before}
+
     success = await join_company(
-        user_id=message.from_user.id,
+        user_id=user_id,
         invite_code=(message.text or "").strip(),
     )
 
     await state.clear()
 
-    if success:
-        await message.answer(
-            "Ты успешно присоединился к компании!",
-            reply_markup=main_keyboard(),
-        )
-    else:
+    if not success:
         await message.answer(
             "Не удалось найти компанию с таким кодом. Проверь его.",
             reply_markup=main_keyboard(),
         )
+        return
+
+    after = await get_user_companies(user_id)
+    new_companies = [
+        company for company in after
+        if company["id"] not in old_ids
+    ]
+
+    if not new_companies:
+        await message.answer(
+            "Ты уже состоишь в этой компании.",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    company = new_companies[0]
+    member_name = (
+        message.from_user.first_name
+        or message.from_user.username
+        or "Новый участник"
+    )
+
+    members = await get_company_members(company["id"])
+
+    for member in members:
+        if member["telegram_id"] == user_id:
+            continue
+
+        try:
+            await bot.send_message(
+                member["telegram_id"],
+                f"В компанию «{company['name']}» присоединился "
+                f"новый участник: {member_name}.",
+            )
+        except Exception:
+            pass
+
+    await message.answer(
+        f"Ты успешно присоединился к компании «{company['name']}»!",
+        reply_markup=main_keyboard(),
+    )
 
 
 async def my_companies_handler(message: Message):
@@ -318,14 +464,15 @@ async def my_companies_handler(message: Message):
         )
         return
 
+    roles = {
+        "owner": "создатель",
+        "admin": "администратор",
+        "member": "участник",
+    }
+
     lines = ["Твои компании:\n"]
 
     for number, company in enumerate(companies, start=1):
-        roles = {
-            "owner": "создатель",
-            "admin": "администратор",
-            "member": "участник",
-        }
         lines.append(
             f"{number}. {company['name']} — "
             f"{roles.get(company['role'], 'участник')}"
@@ -341,18 +488,21 @@ async def companies_callback(callback: CallbackQuery):
     companies = await get_user_companies(callback.from_user.id)
 
     if not companies:
-        await callback.answer("У тебя пока нет компаний.", show_alert=True)
+        await callback.answer(
+            "У тебя пока нет компаний.",
+            show_alert=True,
+        )
         return
 
-    buttons = []
-
-    for company in companies:
-        buttons.append([
+    buttons = [
+        [
             inline_button(
                 company["name"],
                 f"open:{company['id']}",
             )
-        ])
+        ]
+        for company in companies
+    ]
 
     await callback.message.edit_text(
         "Выбери календарь:",
@@ -362,7 +512,76 @@ async def companies_callback(callback: CallbackQuery):
     await callback.answer()
 
 
-# -------------------- ОТКРЫТИЕ КАЛЕНДАРЯ --------------------
+# ============================================================
+# СПИСОК УЧАСТНИКОВ
+# ============================================================
+
+async def send_members(message_or_callback, company_id):
+    members = await get_company_members(company_id)
+
+    if not members:
+        text = "В этой компании пока нет участников."
+    else:
+        lines = ["Участники компании:\n"]
+
+        role_names = {
+            "owner": "создатель",
+            "admin": "администратор",
+            "member": "участник",
+        }
+
+        for number, member in enumerate(members, start=1):
+            lines.append(
+                f"{number}. {user_name(member)} "
+                f"— {role_names.get(member['role'], 'участник')}"
+            )
+
+        text = "\n".join(lines)
+
+    if isinstance(message_or_callback, CallbackQuery):
+        await message_or_callback.message.answer(text)
+        await message_or_callback.answer()
+    else:
+        await message_or_callback.answer(text)
+
+
+async def members_callback(callback: CallbackQuery):
+    _, company_id = callback.data.split(":")
+    company_id = int(company_id)
+
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await send_members(callback, company_id)
+
+
+async def members_menu_handler(message: Message):
+    companies = await get_user_companies(message.from_user.id)
+
+    if not companies:
+        await message.answer("Сначала создай компанию или вступи в неё.")
+        return
+
+    buttons = [
+        [
+            inline_button(
+                company["name"],
+                f"members:{company['id']}",
+            )
+        ]
+        for company in companies
+    ]
+
+    await message.answer(
+        "Выбери компанию:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+# ============================================================
+# ОТКРЫТИЕ КАЛЕНДАРЯ
+# ============================================================
 
 async def calendar_handler(message: Message):
     companies = await get_user_companies(message.from_user.id)
@@ -400,15 +619,23 @@ async def open_company_callback(callback: CallbackQuery):
     )
 
     if not company:
-        await callback.answer("Нет доступа к этому календарю.", show_alert=True)
+        await callback.answer(
+            "Нет доступа к этому календарю.",
+            show_alert=True,
+        )
         return
 
     now = date.today()
 
     await callback.message.edit_text(
         f"Календарь компании «{company['name']}»\n\n"
+        "Обозначения:\n"
+        "🟠 — кто-то занят\n"
+        "🔴 — все участники заняты\n"
+        "🟢 — все свободны\n"
+        "🩷 — встреча утверждена всеми\n\n"
         "Выбери дату:",
-        reply_markup=month_keyboard(
+        reply_markup=await month_keyboard(
             company_id,
             now.year,
             now.month,
@@ -425,32 +652,57 @@ async def month_callback(callback: CallbackQuery):
     year = int(year)
     month = int(month)
 
-    if month == 0:
-        month = 12
-        year -= 1
-    elif month == 13:
-        month = 1
-        year += 1
-
-    companies = await get_user_companies(callback.from_user.id)
-
-    if not any(item["id"] == company_id for item in companies):
+    if not await has_access(callback.from_user.id, company_id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=month_keyboard(company_id, year, month),
+    await callback.message.edit_text(
+        f"Календарь компании "
+        f"«{company_name(await get_user_companies(callback.from_user.id), company_id)}»\n\n"
+        "Обозначения:\n"
+        "🟠 — кто-то занят\n"
+        "🔴 — все участники заняты\n"
+        "🟢 — все свободны\n"
+        "🩷 — встреча утверждена всеми\n\n"
+        "Выбери дату:",
+        reply_markup=await month_keyboard(
+            company_id,
+            year,
+            month,
+        ),
     )
 
     await callback.answer()
 
 
-# -------------------- ПРОСМОТР ДАТЫ --------------------
+async def back_month_callback(callback: CallbackQuery):
+    _, company_id, date_string = callback.data.split(":")
+
+    company_id = int(company_id)
+    year, month, _ = map(int, date_string.split("-"))
+
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "Выбери дату:",
+        reply_markup=await month_keyboard(
+            company_id,
+            year,
+            month,
+        ),
+    )
+
+    await callback.answer()
+
+
+# ============================================================
+# ПРОСМОТР ЗАНЯТОСТИ НА ДАТУ
+# ============================================================
 
 async def show_day(callback: CallbackQuery, company_id, date_string):
-    companies = await get_user_companies(callback.from_user.id)
-
-    if not any(item["id"] == company_id for item in companies):
+    if not await has_access(callback.from_user.id, company_id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
@@ -487,16 +739,13 @@ async def show_day(callback: CallbackQuery, company_id, date_string):
 
         lines.append(f"{name}: {status}")
 
-    lines.extend([
-        "",
-        "Выбери действие:",
-    ])
+    lines.extend(["", "Выбери действие:"])
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 inline_button(
-                    "Отметить занятость",
+                    "Отметить или изменить занятость",
                     f"mark:{company_id}:{date_string}",
                 ),
             ],
@@ -510,6 +759,12 @@ async def show_day(callback: CallbackQuery, company_id, date_string):
                 inline_button(
                     "Предложить встречу",
                     f"propose:{company_id}:{date_string}",
+                ),
+            ],
+            [
+                inline_button(
+                    "Участники компании",
+                    f"members:{company_id}",
                 ),
             ],
             [
@@ -539,31 +794,23 @@ async def day_callback(callback: CallbackQuery):
     await callback.answer()
 
 
-async def back_month_callback(callback: CallbackQuery):
-    _, company_id, date_string = callback.data.split(":")
-    year, month, _ = map(int, date_string.split("-"))
-
-    await callback.message.edit_text(
-        "Выбери дату:",
-        reply_markup=month_keyboard(
-            int(company_id),
-            year,
-            month,
-        ),
-    )
-
-    await callback.answer()
-
-
-# -------------------- ОТМЕТКИ ЗАНЯТОСТИ --------------------
+# ============================================================
+# ОТМЕТКИ ЗАНЯТОСТИ
+# ============================================================
 
 async def mark_callback(callback: CallbackQuery):
     _, company_id, date_string = callback.data.split(":")
+    company_id = int(company_id)
+
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
 
     await callback.message.edit_text(
         f"Отметка занятости на {format_date(date_string)}.\n\n"
-        "Выбери тип отметки:",
-        reply_markup=busy_menu(int(company_id), date_string),
+        "Новая отметка заменит предыдущую занятость "
+        "на эту дату в выбранном календаре.",
+        reply_markup=busy_menu(company_id, date_string),
     )
 
     await callback.answer()
@@ -572,11 +819,15 @@ async def mark_callback(callback: CallbackQuery):
 async def ask_scope(callback, state, company_id, date_string, blocks):
     companies = await get_user_companies(callback.from_user.id)
 
+    if not any(item["id"] == company_id for item in companies):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
     if len(companies) == 1:
         await save_busy_blocks(
             user_id=callback.from_user.id,
             busy_date=date_string,
-            company_ids=[companies[0]["id"]],
+            company_ids=[company_id],
             blocks=blocks,
         )
 
@@ -593,7 +844,6 @@ async def ask_scope(callback, state, company_id, date_string, blocks):
                 ]]
             ),
         )
-
         return
 
     await state.update_data(
@@ -625,12 +875,17 @@ async def busy_all_callback(callback: CallbackQuery, state: FSMContext):
 
 async def until_callback(callback: CallbackQuery, state: FSMContext):
     _, company_id, date_string = callback.data.split(":")
+    company_id = int(company_id)
 
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await state.clear()
     await state.update_data(
-        company_id=int(company_id),
+        company_id=company_id,
         busy_date=date_string,
     )
-
     await state.set_state(CalendarStates.waiting_for_until_hour)
 
     await callback.message.answer(
@@ -645,22 +900,21 @@ async def until_callback(callback: CallbackQuery, state: FSMContext):
 
 async def until_hour_handler(message: Message, state: FSMContext):
     try:
-        end_hour = int(message.text.strip())
+        end_hour = int((message.text or "").strip())
+
         if not 1 <= end_hour <= 24:
             raise ValueError
-    except (ValueError, AttributeError):
+    except ValueError:
         await message.answer("Введи целое число от 1 до 24.")
         return
 
     data = await state.get_data()
 
-    await state.update_data(
-        blocks=[{
-            "start_hour": 0,
-            "end_hour": end_hour,
-            "all_day": False,
-        }]
-    )
+    blocks = [{
+        "start_hour": 0,
+        "end_hour": end_hour,
+        "all_day": False,
+    }]
 
     companies = await get_user_companies(message.from_user.id)
 
@@ -668,17 +922,18 @@ async def until_hour_handler(message: Message, state: FSMContext):
         await save_busy_blocks(
             user_id=message.from_user.id,
             busy_date=data["busy_date"],
-            company_ids=[companies[0]["id"]],
-            blocks=[{
-                "start_hour": 0,
-                "end_hour": end_hour,
-                "all_day": False,
-            }],
+            company_ids=[data["company_id"]],
+            blocks=blocks,
         )
 
         await state.clear()
-        await message.answer("Отметка сохранена.", reply_markup=main_keyboard())
+        await message.answer(
+            "Отметка сохранена.",
+            reply_markup=main_keyboard(),
+        )
         return
+
+    await state.update_data(blocks=blocks)
 
     await message.answer(
         "Где сохранить отметку?",
@@ -688,12 +943,17 @@ async def until_hour_handler(message: Message, state: FSMContext):
 
 async def interval_callback(callback: CallbackQuery, state: FSMContext):
     _, company_id, date_string = callback.data.split(":")
+    company_id = int(company_id)
 
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await state.clear()
     await state.update_data(
-        company_id=int(company_id),
+        company_id=company_id,
         busy_date=date_string,
     )
-
     await state.set_state(CalendarStates.waiting_for_interval)
 
     await callback.message.answer(
@@ -709,7 +969,8 @@ async def interval_callback(callback: CallbackQuery, state: FSMContext):
 
 async def interval_handler(message: Message, state: FSMContext):
     try:
-        parts = message.text.strip().split()
+        parts = (message.text or "").strip().split()
+
         if len(parts) != 2:
             raise ValueError
 
@@ -718,7 +979,7 @@ async def interval_handler(message: Message, state: FSMContext):
         if not 0 <= start_hour < end_hour <= 24:
             raise ValueError
 
-    except (ValueError, AttributeError):
+    except ValueError:
         await message.answer(
             "Неверный формат. Введи два числа от 0 до 24.\n"
             "Например: 10 16."
@@ -726,7 +987,6 @@ async def interval_handler(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    companies = await get_user_companies(message.from_user.id)
 
     blocks = [{
         "start_hour": start_hour,
@@ -734,16 +994,21 @@ async def interval_handler(message: Message, state: FSMContext):
         "all_day": False,
     }]
 
+    companies = await get_user_companies(message.from_user.id)
+
     if len(companies) == 1:
         await save_busy_blocks(
             user_id=message.from_user.id,
             busy_date=data["busy_date"],
-            company_ids=[companies[0]["id"]],
+            company_ids=[data["company_id"]],
             blocks=blocks,
         )
 
         await state.clear()
-        await message.answer("Отметка сохранена.", reply_markup=main_keyboard())
+        await message.answer(
+            "Отметка сохранена.",
+            reply_markup=main_keyboard(),
+        )
         return
 
     await state.update_data(blocks=blocks)
@@ -779,6 +1044,14 @@ async def scope_callback(callback: CallbackQuery, state: FSMContext):
 
     data = await state.get_data()
 
+    if not data.get("company_id") or not data.get("busy_date"):
+        await state.clear()
+        await callback.answer(
+            "Действие устарело. Начни заново.",
+            show_alert=True,
+        )
+        return
+
     companies = await get_user_companies(callback.from_user.id)
 
     if choice == "one":
@@ -786,12 +1059,21 @@ async def scope_callback(callback: CallbackQuery, state: FSMContext):
     else:
         company_ids = [company["id"] for company in companies]
 
-    await save_busy_blocks(
-        user_id=callback.from_user.id,
-        busy_date=data["busy_date"],
-        company_ids=company_ids,
-        blocks=data["blocks"],
-    )
+    if data["company_id"] not in company_ids:
+        await state.clear()
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    try:
+        await save_busy_blocks(
+            user_id=callback.from_user.id,
+            busy_date=data["busy_date"],
+            company_ids=company_ids,
+            blocks=data.get("blocks", []),
+        )
+    except ValueError as error:
+        await callback.answer(str(error), show_alert=True)
+        return
 
     await state.clear()
 
@@ -810,51 +1092,116 @@ async def scope_callback(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# -------------------- ОБЩЕЕ СВОБОДНОЕ ВРЕМЯ --------------------
+# ============================================================
+# ПОИСК ОБЩЕГО СВОБОДНОГО ВРЕМЕНИ
+# ============================================================
 
 async def common_callback(callback: CallbackQuery):
     _, company_id, date_string = callback.data.split(":")
+    company_id = int(company_id)
+
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        f"Поиск свободного времени на {format_date(date_string)}.\n\n"
+        "Выбери, сколько участников должно быть свободно:",
+        reply_markup=common_ratio_keyboard(company_id, date_string),
+    )
+
+    await callback.answer()
+
+
+async def common_ratio_callback(callback: CallbackQuery):
+    _, company_id, date_string, ratio_string = callback.data.split(":")
+
+    company_id = int(company_id)
+    ratio = float(ratio_string)
+
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
 
     slots = await find_common_free_slots(
-        company_id=int(company_id),
+        company_id=company_id,
         busy_date=date_string,
         duration=1,
-        min_available_ratio=1.0,
+        min_available_ratio=ratio,
     )
 
     if not slots:
         text = (
-            "На эту дату не найдено ни одного часа, "
-            "когда свободны все участники."
+            "На эту дату не найдено подходящих свободных часов "
+            "для выбранного количества участников."
         )
     else:
+        threshold = (
+            "все участники"
+            if ratio == 1.0
+            else "не менее 80% участников"
+        )
+
         lines = [
-            f"Общее свободное время на {format_date(date_string)}:",
+            f"Свободное время на {format_date(date_string)}:",
+            f"Условие: {threshold}.",
             "",
         ]
 
         for slot in slots:
             lines.append(
                 f"{format_hour(slot['start_hour'])}–"
-                f"{format_hour(slot['end_hour'])}"
+                f"{format_hour(slot['end_hour'])} "
+                f"({slot['available_count']}/{slot['total_count']} свободны)"
             )
+
+            names = []
+            members = await get_company_members(company_id)
+            member_map = {
+                member["telegram_id"]: user_name(member)
+                for member in members
+            }
+
+            for user_id in slot["available_user_ids"]:
+                names.append(member_map.get(user_id, str(user_id)))
+
+            lines.append("Свободны: " + ", ".join(names))
+            lines.append("")
 
         text = "\n".join(lines)
 
-    await callback.message.answer(text)
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[
+                inline_button(
+                    "Назад к дате",
+                    f"day:{company_id}:{date_string}",
+                )
+            ]]
+        ),
+    )
+
     await callback.answer()
 
 
-# -------------------- ПРЕДЛОЖЕНИЯ ВСТРЕЧ --------------------
+# ============================================================
+# ПРЕДЛОЖЕНИЯ ВСТРЕЧ
+# ============================================================
 
 async def propose_callback(callback: CallbackQuery, state: FSMContext):
     _, company_id, date_string = callback.data.split(":")
+    company_id = int(company_id)
 
+    if not await has_access(callback.from_user.id, company_id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await state.clear()
     await state.update_data(
-        company_id=int(company_id),
+        company_id=company_id,
         meeting_date=date_string,
     )
-
     await state.set_state(CalendarStates.waiting_for_meeting)
 
     await callback.message.answer(
@@ -894,6 +1241,11 @@ async def meeting_handler(message: Message, state: FSMContext, bot: Bot):
     title = parts[2] if len(parts) == 3 else "Встреча"
     data = await state.get_data()
 
+    if not await has_access(message.from_user.id, data["company_id"]):
+        await state.clear()
+        await message.answer("Нет доступа к этой компании.")
+        return
+
     proposal_id = await save_meeting_proposal(
         company_id=data["company_id"],
         created_by=message.from_user.id,
@@ -906,9 +1258,6 @@ async def meeting_handler(message: Message, state: FSMContext, bot: Bot):
     members = await get_company_members(data["company_id"])
 
     for member in members:
-        if member["telegram_id"] == message.from_user.id:
-            continue
-
         try:
             await bot.send_message(
                 member["telegram_id"],
@@ -930,12 +1279,33 @@ async def meeting_handler(message: Message, state: FSMContext, bot: Bot):
     )
 
 
+async def meetings_menu_handler(message: Message):
+    companies = await get_user_companies(message.from_user.id)
+
+    if not companies:
+        await message.answer("Сначала создай компанию или вступи в неё.")
+        return
+
+    buttons = [
+        [
+            inline_button(
+                company["name"],
+                f"meetings:{company['id']}",
+            )
+        ]
+        for company in companies
+    ]
+
+    await message.answer(
+        "Выбери компанию:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
 async def meetings_callback(callback: CallbackQuery):
     company_id = int(callback.data.split(":")[1])
 
-    companies = await get_user_companies(callback.from_user.id)
-
-    if not any(item["id"] == company_id for item in companies):
+    if not await has_access(callback.from_user.id, company_id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
@@ -952,9 +1322,17 @@ async def meetings_callback(callback: CallbackQuery):
 
     for proposal in proposals:
         title = proposal["title"] or "Встреча"
+
+        status_names = {
+            "voting": "голосование",
+            "accepted": "утверждена",
+            "rejected": "отклонена",
+            "cancelled": "отменена",
+        }
+
         label = (
-            f"{title} — "
-            f"{format_date(proposal['meeting_date'])}"
+            f"{title} — {format_date(proposal['meeting_date'])} "
+            f"({status_names.get(proposal['status'], proposal['status'])})"
         )
 
         buttons.append([
@@ -981,9 +1359,7 @@ async def proposal_callback(callback: CallbackQuery):
         await callback.answer("Предложение не найдено.", show_alert=True)
         return
 
-    companies = await get_user_companies(callback.from_user.id)
-
-    if not any(item["id"] == proposal["company_id"] for item in companies):
+    if not await has_access(callback.from_user.id, proposal["company_id"]):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
@@ -995,67 +1371,11 @@ async def proposal_callback(callback: CallbackQuery):
         "maybe": "Пока не знаю",
     }
 
-    lines = [
-        proposal["title"] or "Встреча",
-        "",
-        f"Дата: {format_date(proposal['meeting_date'])}",
-        (
-            f"Время: {format_hour(proposal['start_hour'])}–"
-            f"{format_hour(proposal['end_hour'])}"
-        ),
-        "",
-        "Голоса:",
-    ]
-
-    if votes:
-        for vote in votes:
-            name = vote.get("first_name") or vote.get("username") or str(vote["user_id"])
-            lines.append(f"{name}: {vote_names[vote['vote']]}")
-    else:
-        lines.append("Пока никто не проголосовал.")
-
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                inline_button("Согласен", f"vote:{proposal_id}:yes"),
-                inline_button("Не могу", f"vote:{proposal_id}:no"),
-            ],
-            [
-                inline_button("Пока не знаю", f"vote:{proposal_id}:maybe"),
-            ],
-        ]
-    )
-
-    await callback.message.answer(
-        "\n".join(lines),
-        reply_markup=keyboard,
-    )
-
-    await callback.answer()
-
-
-async def vote_callback(callback: CallbackQuery):
-    _, proposal_id, vote = callback.data.split(":")
-
-    try:
-        await save_meeting_vote(
-            proposal_id=int(proposal_id),
-            user_id=callback.from_user.id,
-            vote=vote,
-        )
-    except ValueError as error:
-        await callback.answer(str(error), show_alert=True)
-        return
-
-    await callback.answer("Твой голос сохранён.")
-
-    proposal = await get_meeting_proposal(int(proposal_id))
-    votes = await get_meeting_votes(int(proposal_id))
-
-    vote_names = {
-        "yes": "Согласен",
-        "no": "Не могу",
-        "maybe": "Пока не знаю",
+    status_names = {
+        "voting": "Идёт голосование",
+        "accepted": "Встреча утверждена всеми участниками",
+        "rejected": "Встреча отклонена",
+        "cancelled": "Встреча отменена",
     }
 
     lines = [
@@ -1067,17 +1387,159 @@ async def vote_callback(callback: CallbackQuery):
             f"{format_hour(proposal['end_hour'])}"
         ),
         "",
+        status_names.get(proposal["status"], proposal["status"]),
+        "",
+        "Голоса:",
+    ]
+
+    if votes:
+        for vote in votes:
+            name = (
+                vote.get("first_name")
+                or (
+                    "@" + vote["username"]
+                    if vote.get("username")
+                    else str(vote["user_id"])
+                )
+            )
+            lines.append(f"{name}: {vote_names[vote['vote']]}")
+    else:
+        lines.append("Пока никто не проголосовал.")
+
+    keyboard = []
+
+    if proposal["status"] == "voting":
+        keyboard = [
+            [
+                inline_button("Согласен", f"vote:{proposal_id}:yes"),
+                inline_button("Не могу", f"vote:{proposal_id}:no"),
+            ],
+            [
+                inline_button("Пока не знаю", f"vote:{proposal_id}:maybe"),
+            ],
+        ]
+
+    await callback.message.answer(
+        "\n".join(lines),
+        reply_markup=(
+            InlineKeyboardMarkup(inline_keyboard=keyboard)
+            if keyboard else None
+        ),
+    )
+
+    await callback.answer()
+
+
+async def vote_callback(callback: CallbackQuery, bot: Bot):
+    _, proposal_id_string, vote = callback.data.split(":")
+    proposal_id = int(proposal_id_string)
+
+    try:
+        result = await save_meeting_vote(
+            proposal_id=proposal_id,
+            user_id=callback.from_user.id,
+            vote=vote,
+        )
+    except ValueError as error:
+        await callback.answer(str(error), show_alert=True)
+        return
+
+    await callback.answer("Твой голос сохранён.")
+
+    proposal = await get_meeting_proposal(proposal_id)
+
+    if not proposal:
+        return
+
+    votes = await get_meeting_votes(proposal_id)
+
+    vote_names = {
+        "yes": "Согласен",
+        "no": "Не могу",
+        "maybe": "Пока не знаю",
+    }
+
+    status_names = {
+        "voting": "Идёт голосование",
+        "accepted": "Встреча утверждена всеми участниками",
+        "rejected": "Встреча отклонена",
+        "cancelled": "Встреча отменена",
+    }
+
+    lines = [
+        proposal["title"] or "Встреча",
+        "",
+        f"Дата: {format_date(proposal['meeting_date'])}",
+        (
+            f"Время: {format_hour(proposal['start_hour'])}–"
+            f"{format_hour(proposal['end_hour'])}"
+        ),
+        "",
+        status_names.get(result["status"], result["status"]),
+        "",
         "Голоса:",
     ]
 
     for item in votes:
-        name = item.get("first_name") or item.get("username") or str(item["user_id"])
+        name = (
+            item.get("first_name")
+            or (
+                "@" + item["username"]
+                if item.get("username")
+                else str(item["user_id"])
+            )
+        )
         lines.append(f"{name}: {vote_names[item['vote']]}")
 
-    await callback.message.edit_text("\n".join(lines))
+    keyboard = []
+
+    if result["status"] == "voting":
+        keyboard = [
+            [
+                inline_button("Согласен", f"vote:{proposal_id}:yes"),
+                inline_button("Не могу", f"vote:{proposal_id}:no"),
+            ],
+            [
+                inline_button("Пока не знаю", f"vote:{proposal_id}:maybe"),
+            ],
+        ]
+
+    try:
+        await callback.message.edit_text(
+            "\n".join(lines),
+            reply_markup=(
+                InlineKeyboardMarkup(inline_keyboard=keyboard)
+                if keyboard else None
+            ),
+        )
+    except Exception:
+        pass
+
+    # Если встреча получила окончательный статус, уведомляем компанию.
+    if result["status"] in ("accepted", "rejected"):
+        members = await get_company_members(proposal["company_id"])
+
+        notification = (
+            "Встреча утверждена всеми участниками."
+            if result["status"] == "accepted"
+            else "Голосование завершено. Встреча не утверждена."
+        )
+
+        for member in members:
+            try:
+                await bot.send_message(
+                    member["telegram_id"],
+                    f"{proposal['title'] or 'Встреча'}\n"
+                    f"{format_date(proposal['meeting_date'])}\n"
+                    f"{notification}",
+                )
+            except Exception:
+                pass
 
 
-# -------------------- ОТМЕНА --------------------
+# ============================================================
+# ОТМЕНА ДЕЙСТВИЯ
+# ============================================================
 
 async def cancel_handler(message: Message, state: FSMContext):
     await state.clear()
@@ -1088,7 +1550,9 @@ async def cancel_handler(message: Message, state: FSMContext):
     )
 
 
-# -------------------- ЗАПУСК --------------------
+# ============================================================
+# ЗАПУСК
+# ============================================================
 
 async def main():
     await init_db()
@@ -1121,9 +1585,12 @@ async def main():
         calendar_handler,
         Command("calendar"),
     )
-
     dp.message.register(
-        async_meetings_placeholder,
+        members_menu_handler,
+        F.text == "Участники",
+    )
+    dp.message.register(
+        meetings_menu_handler,
         F.text == "Предложения встреч",
     )
 
@@ -1149,7 +1616,7 @@ async def main():
         CalendarStates.waiting_for_meeting,
     )
 
-    # Кнопки календаря и компаний
+    # Компании и календарь
     dp.callback_query.register(
         companies_callback,
         F.data == "companies",
@@ -1171,11 +1638,15 @@ async def main():
         F.data.startswith("backmonth:"),
     )
     dp.callback_query.register(
-        mark_callback,
-        F.data.startswith("mark:"),
+        members_callback,
+        F.data.startswith("members:"),
     )
 
     # Отметки занятости
+    dp.callback_query.register(
+        mark_callback,
+        F.data.startswith("mark:"),
+    )
     dp.callback_query.register(
         busy_all_callback,
         F.data.startswith("busyall:"),
@@ -1197,10 +1668,14 @@ async def main():
         F.data.startswith("scope:"),
     )
 
-    # Поиск свободного времени
+    # Свободное время
     dp.callback_query.register(
         common_callback,
         F.data.startswith("common:"),
+    )
+    dp.callback_query.register(
+        common_ratio_callback,
+        F.data.startswith("commonratio:"),
     )
 
     # Встречи
@@ -1221,6 +1696,7 @@ async def main():
         F.data.startswith("vote:"),
     )
 
+    # Кнопки-заглушки календаря
     dp.callback_query.register(
         lambda callback: callback.answer(),
         F.data == "noop",
@@ -1228,30 +1704,10 @@ async def main():
 
     print("Бот запущен!")
 
-    await dp.start_polling(bot)
-
-
-async def async_meetings_placeholder(message: Message):
-    companies = await get_user_companies(message.from_user.id)
-
-    if not companies:
-        await message.answer("Сначала вступи в компанию.")
-        return
-
-    buttons = [
-        [
-            inline_button(
-                company["name"],
-                f"meetings:{company['id']}",
-            )
-        ]
-        for company in companies
-    ]
-
-    await message.answer(
-        "Выбери компанию:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-    )
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
